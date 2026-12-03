@@ -74,13 +74,15 @@ Keep the window with the server open while you use the app.
 ## 6. Use the web app
 
 1. **Camera:** allow camera access when Chrome asks. If you miss it, click **Start camera**.
-2. **Face tracking:** green boxes should appear on your eyes. The EAR number is about 0.25–0.35 when your eyes are open.
+2. **Face tracking and calibration:** green boxes should appear on your eyes. For the first 3 seconds, look ahead with your eyes open: the app calibrates to your eyes and head position and sets the EAR threshold. Click **Calibrate** to redo it, for example after changing seats or lighting.
 3. **Connect the car:** click **Connect car**, choose **ESP32-Motor** (the Bluetooth serial port) in the list, and click Connect.
 4. **Driving:** with **Auto forward** on, the car drives forward.
 5. **Manual driving:** untick **Auto forward**. Hold Forward, Back, Left, or Right to move. Release to stop.
 6. **Stop:** click **Stop**. This turns off auto forward and halts the car. Tick **Auto forward** again to drive automatically.
-7. **Sleep test:** close your eyes for more than 2 seconds. The car stops, the buzzer sounds, and the status shows **Stopped, buzzer on**. Open your eyes to resume.
-8. **Telegram:** closing your eyes for 5 seconds sends an alert, if the Telegram ESP32 is connected.
+7. **Sleep test:** close your eyes for more than 2 seconds. The car stops, the buzzer sounds, and the status shows **Stopped, buzzer on**. Open your eyes to resume. Dropping your head or moving out of the camera view for 2 seconds does the same.
+8. **Looking away:** turn your head away for 3 seconds. The buzzer sounds but the car keeps driving until you look back.
+9. **Fatigue warning:** the Status card shows PERCLOS (share of the last minute your eyes were closed) and the yawns and nods counted in the last 5 minutes. Above 15%, or at 3 yawns or 3 nods, the app shows a fatigue warning and the buzzer chirps once.
+10. **Telegram:** closing your eyes for 5 seconds sends an alert, if the Telegram ESP32 is connected.
 
 You can change the 2-second and 5-second times, and the EAR threshold, in the **Settings** card.
 

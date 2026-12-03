@@ -151,19 +151,20 @@
 <body>
 <header>
   <h1>Driver Sleep Monitor</h1>
-  <p>Eyes closed for 2 s: the car stops and the buzzer sounds until your eyes open. Eyes closed for 5 s: Telegram alert.</p>
+  <p>The car stops and the buzzer sounds if your eyes stay closed, your head drops, or your face leaves the camera for 2 s. It also warns when you look away, yawn often, nod, or keep closing your eyes over the last minute.</p>
 </header>
 
 <main>
   <section class="card">
     <h2>Camera</h2>
     <button id="cameraBtn">Start camera</button>
+    <button id="calibrateBtn" class="secondary" disabled>Calibrate (look ahead, eyes open, 3 s)</button>
     <div id="stage">
       <video id="video" playsinline muted></video>
       <canvas id="canvas" width="720" height="480"></canvas>
     </div>
     <p style="color: var(--muted); font-size: 13px; margin: 10px 0 0;">
-      Demo mode: hold <strong>Space</strong> to close your eyes.
+      Calibration runs by itself when the camera starts. Demo mode: hold <strong>Space</strong> to close your eyes.
     </p>
   </section>
 
@@ -172,7 +173,11 @@
       <h2>Status</h2>
       <div class="stage-label ok" id="stageLabel">Starting…</div>
       <div class="big" id="timer">0.00 s</div>
-      <div class="row"><span>EAR</span><span id="ear">N/A</span></div>
+      <div class="row"><span>EAR (threshold)</span><span id="ear">N/A</span></div>
+      <div class="row"><span>Head</span><span id="headState">N/A</span></div>
+      <div class="row"><span>PERCLOS (last 60 s)</span><span id="perclos">0%</span></div>
+      <div class="row"><span>Yawns / nods (5 min)</span><span id="fatigueCount">0 / 0</span></div>
+      <div class="row"><span>Light</span><span id="lightState">N/A</span></div>
       <div class="row"><span>Car</span><span id="carState">Not connected</span></div>
       <div class="row"><span>Telegram ESP32</span><span id="telegramState">Simulated</span></div>
     </section>
@@ -204,7 +209,7 @@
       <h2>Settings</h2>
       <button id="telegramBtn" class="secondary">Connect Telegram ESP32 (optional)</button>
       <button id="demoBtn" class="secondary">Switch to demo mode</button>
-      <label>EAR threshold <input id="threshold" type="number" step="0.01" min="0" max="1" value="0.23"></label>
+      <label>EAR threshold <input id="threshold" type="number" step="0.01" min="0.05" max="0.5" value="0.23"></label>
       <label>Car stop after (s) <input id="minInterval" type="number" step="0.5" min="0.5" value="2"></label>
       <label>Telegram alert after (s) <input id="maxInterval" type="number" step="0.5" min="1" value="5"></label>
     </section>
@@ -217,7 +222,8 @@
 </main>
 
 <script type="module">
-import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+// Loaded from this folder, so the app works without an internet connection.
+import { FaceLandmarker, FilesetResolver } from "./vendor/tasks-vision/vision_bundle.mjs";
 
 const $ = id => document.getElementById(id);
 const video = $("video");
@@ -225,37 +231,91 @@ const canvas = $("canvas");
 const ctx = canvas.getContext("2d");
 const encoder = new TextEncoder();
 
-// MediaPipe landmark indices for the eyes (same as main.py)
+// MediaPipe Face Mesh landmark indices
 const LEFT_EYE = [33, 160, 158, 133, 153, 144];
 const RIGHT_EYE = [362, 385, 387, 263, 373, 380];
+const LM = { nose: 1, leftOuter: 33, rightOuter: 263, mouthTop: 13, mouthBottom: 14, mouthLeft: 78, mouthRight: 308 };
 const DIRECTION_NAMES = { F: "forward", B: "backward", L: "left", R: "right", S: "stopped" };
 
-// minInterval = car stop, maxInterval = Telegram alert
+// Settings card values. minInterval = car stop, maxInterval = Telegram alert.
 const cfg = { threshold: 0.23, minInterval: 2.0, maxInterval: 5.0 };
+
+// Fixed rules for the extra checks. Change them here if testing shows a need.
+const RULES = {
+  calibrationSec: 3,      // length of the open-eye calibration
+  thresholdFactor: 0.75,  // eyes count as closed below 75% of the driver's open-eye EAR
+  yawDelta: 0.15,         // allowed left/right head turn from the calibrated pose
+  pitchDelta: 0.12,       // allowed up/down head tilt from the calibrated pose
+  lookAwaySec: 3,         // facing away this long sounds the buzzer (car keeps driving)
+  nodMinSec: 0.3,         // a head drop at least this long, but shorter than the stop time, is a nod
+  yawnMar: 0.6,           // mouth opening ratio that counts as a yawn
+  yawnSec: 1.5,           // ... held at least this long
+  fatigueWindowSec: 300,  // yawns and nods are counted over the last 5 minutes
+  fatigueCount: 3,        // this many yawns or nods raises a fatigue warning
+  perclosWindowSec: 60,   // PERCLOS: share of time the eyes were closed in this window
+  perclosMinSec: 30,      // PERCLOS is only judged once this much data exists
+  perclosLimit: 0.15,     // more than 15% eye closure raises a fatigue warning
+  lowLight: 50,           // mean frame brightness (0-255) below this shows a low-light warning
+  staleMs: 600,           // if detection stops running this long, the car is stopped
+};
+
 const state = {
   ear: null,
-  closedStart: null,
-  closedSeconds: 0,
-  carStopped: false,
+  measures: null,
+  ready: false,
+  closedSec: 0,
+  noFaceSec: 0,
+  headDownSec: 0,
+  awaySec: 0,
+  alarm: null,          // reason the car is stopped, or null
   telegramSent: false,
+  awayWarned: false,
+  fatigue: false,
+  perclos: 0,
+  brightness: null,
+  chirpUntil: 0,
+  lastLoop: 0,
   autoMode: true,
   manualDir: "S",
   demo: false,
   spaceDown: false,
 };
+const baseline = { ear: null, yaw: null, pitch: null };
+const calib = { active: false, until: 0, ears: [], yaws: [], pitches: [] };
+const since = {};                     // start time of each running condition
+const events = { yawns: [], nods: [] };
+const perclosSamples = [];            // [time, eyesClosed]
+let yawnCounted = false;
+let lastBrightnessCheck = 0;
+const lightCanvas = document.createElement("canvas");
+lightCanvas.width = 32;
+lightCanvas.height = 24;
+const lightCtx = lightCanvas.getContext("2d", { willReadFrequently: true });
+
 const hw = { car: null, telegram: null };
 let landmarker = null;
 let cameraStream = null;
 let heartbeatTimer = null;
 let heartbeatBusy = false;
 
-// ---------- Logging ----------
+// ---------- Helpers ----------
 function log(message, cls = "") {
   const li = document.createElement("li");
   li.className = cls;
   li.textContent = `${new Date().toLocaleTimeString()}  ${message}`;
   $("log").prepend(li);
   while ($("log").children.length > 100) $("log").lastChild.remove();
+}
+
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const median = arr => { const s = [...arr].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+// Seconds a condition has been true without a break; 0 when it is false.
+function heldFor(name, active, t) {
+  if (!active) { since[name] = null; return 0; }
+  if (since[name] == null) since[name] = t;
+  return t - since[name];
 }
 
 // ---------- Serial connections (Web Serial) ----------
@@ -321,11 +381,17 @@ async function sendTelegramAlert() {
 }
 
 // The car needs a steady stream of lines. Each line sets motion and buzzer;
-// if the lines stop, the car's own watchdog stops it.
+// if the lines stop, the car's own watchdog stops it within 1 s.
 function carCommand() {
-  if (state.closedSeconds >= cfg.minInterval) return { motion: "S", buzzer: "1" };
-  if (state.autoMode) return { motion: "F", buzzer: "0" };
-  return { motion: state.manualDir, buzzer: "0" };
+  const t = performance.now() / 1000;
+  // Detection has stopped (tab hidden, browser busy): never keep driving blind.
+  if (performance.now() - state.lastLoop > RULES.staleMs) return { motion: "S", buzzer: "1" };
+  // Camera or face model not running yet: hold the car still.
+  if (!state.ready) return { motion: "S", buzzer: "0" };
+  if (state.alarm) return { motion: "S", buzzer: "1" };
+  const buzz = state.awaySec >= RULES.lookAwaySec || t < state.chirpUntil ? "1" : "0";
+  if (state.autoMode) return { motion: "F", buzzer: buzz };
+  return { motion: state.manualDir, buzzer: buzz };
 }
 
 function startHeartbeat() {
@@ -361,13 +427,29 @@ function updateManualButtons() {
   document.querySelectorAll(".dir").forEach(btn => { btn.disabled = !manual; });
 }
 
-// ---------- Detection ----------
+// ---------- Measurements ----------
 function eyeAspectRatio(landmarks, indices, w, h) {
   const p = indices.map(i => [landmarks[i].x * w, landmarks[i].y * h]);
-  const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const horizontal = dist(p[0], p[3]);
   if (horizontal === 0) return 0;
   return (dist(p[1], p[5]) + dist(p[2], p[4])) / (2 * horizontal);
+}
+
+// EAR, head pose ratios and mouth opening from one set of landmarks.
+// yaw: where the nose sits between the outer eye corners (about 0.5 when facing ahead).
+// pitch: how far the nose sits below the eye line, relative to eye spacing (grows as the head drops).
+function measure(lm, w, h) {
+  const P = i => [lm[i].x * w, lm[i].y * h];
+  const ear = (eyeAspectRatio(lm, LEFT_EYE, w, h) + eyeAspectRatio(lm, RIGHT_EYE, w, h)) / 2;
+  const l = P(LM.leftOuter);
+  const r = P(LM.rightOuter);
+  const n = P(LM.nose);
+  const eyeSpan = dist(l, r) || 1;
+  const yaw = (n[0] - l[0]) / ((r[0] - l[0]) || 1);
+  const pitch = (n[1] - (l[1] + r[1]) / 2) / eyeSpan;
+  const mouthW = dist(P(LM.mouthLeft), P(LM.mouthRight));
+  const mar = mouthW ? dist(P(LM.mouthTop), P(LM.mouthBottom)) / mouthW : 0;
+  return { ear, yaw, pitch, mar };
 }
 
 function boundsOf(landmarks, indices, w, h) {
@@ -376,63 +458,161 @@ function boundsOf(landmarks, indices, w, h) {
   return { x0: Math.min(...xs), y0: Math.min(...ys), x1: Math.max(...xs), y1: Math.max(...ys) };
 }
 
+function checkBrightness(now) {
+  if (state.demo || video.readyState < 2 || now - lastBrightnessCheck < 500) return;
+  lastBrightnessCheck = now;
+  lightCtx.drawImage(video, 0, 0, lightCanvas.width, lightCanvas.height);
+  const px = lightCtx.getImageData(0, 0, lightCanvas.width, lightCanvas.height).data;
+  let sum = 0;
+  for (let i = 0; i < px.length; i += 4) sum += 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  state.brightness = sum / (px.length / 4);
+}
+
+// ready: monitoring is running. face: a face is in view. closed: eyes below threshold.
 function detect(now) {
   if (state.demo) {
     state.ear = state.spaceDown ? 0.15 : 0.35;
-    return { closed: state.spaceDown, boxes: [] };
+    return { ready: true, face: true, closed: state.spaceDown, boxes: [], m: null };
   }
   if (!landmarker || video.readyState < 2) {
     state.ear = null;
-    return { closed: false, boxes: [] };
+    return { ready: false, face: false, closed: false, boxes: [], m: null };
   }
+  checkBrightness(now);
   const result = landmarker.detectForVideo(video, now);
   if (!result.faceLandmarks || result.faceLandmarks.length === 0) {
     state.ear = null;
-    return { closed: false, boxes: [] };
+    return { ready: true, face: false, closed: false, boxes: [], m: null };
   }
   const lm = result.faceLandmarks[0];
   const w = canvas.width;
   const h = canvas.height;
-  const left = eyeAspectRatio(lm, LEFT_EYE, w, h);
-  const right = eyeAspectRatio(lm, RIGHT_EYE, w, h);
-  state.ear = (left + right) / 2;
+  const m = measure(lm, w, h);
+  state.ear = m.ear;
   return {
-    closed: state.ear < cfg.threshold,
+    ready: true,
+    face: true,
+    closed: m.ear < cfg.threshold,
     boxes: [boundsOf(lm, LEFT_EYE, w, h), boundsOf(lm, RIGHT_EYE, w, h)],
+    m,
   };
 }
 
-function updateTimers(closed) {
-  const t = performance.now() / 1000;
-  if (closed) {
-    if (state.closedStart === null) state.closedStart = t;
-    state.closedSeconds = t - state.closedStart;
-
-    if (state.closedSeconds >= cfg.minInterval && !state.carStopped) {
-      state.carStopped = true;
-      log(`Eyes closed ${state.closedSeconds.toFixed(1)} s: car stopped, buzzer on`, "alert");
-    }
-    if (state.closedSeconds >= cfg.maxInterval && !state.telegramSent) {
-      state.telegramSent = true;
-      log(`Eyes closed ${state.closedSeconds.toFixed(1)} s: sending Telegram alert`, "alert");
-      sendTelegramAlert();
-    }
-  } else {
-    if (state.carStopped) {
-      log(state.autoMode && hw.car ? "Eyes open: car drives forward again" : "Eyes open: car stop lifted", "ok");
-    }
-    state.closedStart = null;
-    state.closedSeconds = 0;
-    state.carStopped = false;
-    state.telegramSent = false;
+// ---------- Calibration ----------
+function startCalibration() {
+  if (state.demo || !landmarker) {
+    log("Calibration needs the camera.", "warn");
+    return;
   }
+  calib.active = true;
+  calib.until = performance.now() / 1000 + RULES.calibrationSec;
+  calib.ears = [];
+  calib.yaws = [];
+  calib.pitches = [];
+  log("Calibrating: look ahead with your eyes open for 3 s", "warn");
+}
+
+function feedCalibration(m, t) {
+  if (!calib.active) return;
+  if (m) {
+    calib.ears.push(m.ear);
+    calib.yaws.push(m.yaw);
+    calib.pitches.push(m.pitch);
+  }
+  if (t < calib.until) return;
+  calib.active = false;
+  if (calib.ears.length < 15) {
+    log("Calibration failed: face not seen clearly. Click Calibrate to try again.", "err");
+    return;
+  }
+  baseline.ear = median(calib.ears);
+  baseline.yaw = median(calib.yaws);
+  baseline.pitch = median(calib.pitches);
+  cfg.threshold = Math.round(clamp(baseline.ear * RULES.thresholdFactor, 0.15, 0.30) * 100) / 100;
+  $("threshold").value = cfg.threshold.toFixed(2);
+  log(`Calibrated: open-eye EAR ${baseline.ear.toFixed(2)}, threshold set to ${cfg.threshold.toFixed(2)}`, "ok");
+}
+
+// ---------- Decision logic ----------
+function addEvent(kind, t, label) {
+  events[kind].push(t);
+  log(`${label} detected`, "warn");
+}
+
+function update(det, t) {
+  const m = det.m;
+  state.ready = det.ready;
+  state.measures = m;
+  feedCalibration(m, t);
+
+  const closed = det.face && det.closed;
+  state.closedSec = heldFor("closed", closed, t);
+  state.noFaceSec = heldFor("noFace", det.ready && !det.face, t);
+
+  // Head pose, judged against the driver's own calibrated pose
+  const posed = m && baseline.yaw !== null;
+  const yawning = !!m && m.mar > RULES.yawnMar;
+  const headDown = posed && m.pitch - baseline.pitch > RULES.pitchDelta;
+  const away = posed && !headDown && !yawning &&
+    (Math.abs(m.yaw - baseline.yaw) > RULES.yawDelta || baseline.pitch - m.pitch > RULES.pitchDelta);
+  const prevDown = state.headDownSec;
+  state.headDownSec = heldFor("headDown", headDown, t);
+  if (!headDown && prevDown >= RULES.nodMinSec && prevDown < cfg.minInterval) addEvent("nods", t, "Head nod");
+  state.awaySec = heldFor("away", away, t);
+  if (state.awaySec >= RULES.lookAwaySec && !state.awayWarned) {
+    state.awayWarned = true;
+    log("Looking away from the road: buzzer on", "warn");
+  }
+  if (state.awaySec === 0) state.awayWarned = false;
+
+  // Yawns: mouth wide open for at least yawnSec counts once
+  const yawnHeld = heldFor("yawn", yawning, t);
+  if (yawning && yawnHeld >= RULES.yawnSec && !yawnCounted) {
+    yawnCounted = true;
+    addEvent("yawns", t, "Yawn");
+  }
+  if (!yawning) yawnCounted = false;
+
+  // PERCLOS over the last minute
+  if (det.face) perclosSamples.push([t, closed]);
+  while (perclosSamples.length && perclosSamples[0][0] < t - RULES.perclosWindowSec) perclosSamples.shift();
+  const enoughData = perclosSamples.length > 0 && t - perclosSamples[0][0] >= RULES.perclosMinSec;
+  state.perclos = perclosSamples.length ? perclosSamples.filter(s => s[1]).length / perclosSamples.length : 0;
+
+  for (const kind of ["yawns", "nods"]) events[kind] = events[kind].filter(x => x > t - RULES.fatigueWindowSec);
+  const fatigue = (enoughData && state.perclos > RULES.perclosLimit) ||
+    events.yawns.length >= RULES.fatigueCount || events.nods.length >= RULES.fatigueCount;
+  if (fatigue && !state.fatigue) {
+    state.chirpUntil = t + 1;
+    log("Fatigue signs (PERCLOS, yawns or nods): take a break soon", "alert");
+  }
+  state.fatigue = fatigue;
+
+  // Car stop: eyes closed, head down, or driver out of view for minInterval
+  let alarm = null;
+  if (state.closedSec >= cfg.minInterval) alarm = "eyes closed";
+  else if (state.headDownSec >= cfg.minInterval) alarm = "head down";
+  else if (state.noFaceSec >= cfg.minInterval) alarm = "driver not visible";
+  if (alarm && !state.alarm) log(`${alarm} for ${cfg.minInterval.toFixed(1)} s: car stopped, buzzer on`, "alert");
+  if (!alarm && state.alarm) {
+    log(state.autoMode && hw.car ? "Driver alert again: car drives forward" : "Driver alert again: car stop lifted", "ok");
+  }
+  state.alarm = alarm;
+
+  const longest = Math.max(state.closedSec, state.headDownSec, state.noFaceSec);
+  if (alarm && longest >= cfg.maxInterval && !state.telegramSent) {
+    state.telegramSent = true;
+    log(`${alarm} for ${longest.toFixed(1)} s: sending Telegram alert`, "alert");
+    sendTelegramAlert();
+  }
+  if (!alarm) state.telegramSent = false;
 }
 
 // ---------- Drawing ----------
 function drawFrame(det) {
   const w = canvas.width;
   const h = canvas.height;
-  const sec = state.closedSeconds;
+  const sec = Math.max(state.closedSec, state.headDownSec, state.noFaceSec);
   const min = cfg.minInterval;
   const max = cfg.maxInterval;
 
@@ -443,12 +623,14 @@ function drawFrame(det) {
     ctx.fillRect(0, 0, w, h);
     ctx.fillStyle = "#fff";
     ctx.font = "bold 26px system-ui";
-    ctx.fillText("DEMO MODE", 40, 150);
-    ctx.font = "18px system-ui";
-    ctx.fillStyle = "#ffd166";
-    ctx.fillText("Hold SPACE to close your eyes", 40, 200);
-    ctx.fillStyle = "#86efac";
-    ctx.fillText("Release SPACE to open them", 40, 235);
+    ctx.fillText(state.demo ? "DEMO MODE" : "WAITING FOR CAMERA", 40, 150);
+    if (state.demo) {
+      ctx.font = "18px system-ui";
+      ctx.fillStyle = "#ffd166";
+      ctx.fillText("Hold SPACE to close your eyes", 40, 200);
+      ctx.fillStyle = "#86efac";
+      ctx.fillText("Release SPACE to open them", 40, 235);
+    }
   }
 
   for (const b of det.boxes) {
@@ -458,15 +640,29 @@ function drawFrame(det) {
   }
 
   let text, color, bg;
-  if (sec >= max) { text = `CRITICAL: EYES CLOSED > ${max.toFixed(1)} s`; color = "#ef4444"; bg = "rgba(120,0,0,.85)"; }
-  else if (sec >= min) { text = `CAR STOPPED: EYES CLOSED ${sec.toFixed(1)} s`; color = "#f59e0b"; bg = "rgba(110,60,0,.85)"; }
-  else if (sec > 0.3) { text = `EYES CLOSED (${sec.toFixed(1)} s)`; color = "#facc15"; bg = "rgba(20,20,20,.7)"; }
+  if (state.alarm && sec >= max) { text = `CRITICAL: ${state.alarm.toUpperCase()} > ${max.toFixed(1)} s`; color = "#ef4444"; bg = "rgba(120,0,0,.85)"; }
+  else if (state.alarm) { text = `CAR STOPPED: ${state.alarm.toUpperCase()} ${sec.toFixed(1)} s`; color = "#f59e0b"; bg = "rgba(110,60,0,.85)"; }
+  else if (!state.ready) { text = "WAITING FOR CAMERA: CAR HELD"; color = "#facc15"; bg = "rgba(20,20,20,.7)"; }
+  else if (calib.active) { text = "CALIBRATING: LOOK AHEAD, EYES OPEN"; color = "#60a5fa"; bg = "rgba(20,20,20,.7)"; }
+  else if (state.noFaceSec > 0.3) { text = `DRIVER NOT VISIBLE (${state.noFaceSec.toFixed(1)} s)`; color = "#facc15"; bg = "rgba(20,20,20,.7)"; }
+  else if (state.closedSec > 0.3) { text = `EYES CLOSED (${state.closedSec.toFixed(1)} s)`; color = "#facc15"; bg = "rgba(20,20,20,.7)"; }
+  else if (state.headDownSec > 0.3) { text = `HEAD DOWN (${state.headDownSec.toFixed(1)} s)`; color = "#facc15"; bg = "rgba(20,20,20,.7)"; }
+  else if (state.awaySec >= RULES.lookAwaySec) { text = "LOOK AT THE ROAD"; color = "#f59e0b"; bg = "rgba(110,60,0,.85)"; }
+  else if (state.fatigue) { text = "FATIGUE SIGNS: TAKE A BREAK SOON"; color = "#f59e0b"; bg = "rgba(20,20,20,.7)"; }
   else { text = "DRIVER AWAKE & ALERT"; color = "#22c55e"; bg = "rgba(20,20,20,.7)"; }
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, 56);
   ctx.fillStyle = color;
   ctx.font = "bold 20px system-ui";
   ctx.fillText(text, 16, 36);
+
+  if (state.brightness !== null && state.brightness < RULES.lowLight && !state.demo) {
+    ctx.fillStyle = "rgba(110,60,0,.85)";
+    ctx.fillRect(w - 230, 66, 214, 30);
+    ctx.fillStyle = "#facc15";
+    ctx.font = "bold 15px system-ui";
+    ctx.fillText("LOW LIGHT: LESS RELIABLE", w - 220, 86);
+  }
 
   const barX = 20, barY = h - 34, barW = w - 40, barH = 18;
   ctx.fillStyle = "#333";
@@ -482,23 +678,39 @@ function drawFrame(det) {
 // ---------- Readouts ----------
 function carStatusText() {
   if (!hw.car) return "Not connected";
-  if (state.closedSeconds >= cfg.minInterval) return "Stopped, buzzer on";
+  if (!state.ready) return "Held: waiting for camera";
+  if (state.alarm) return "Stopped, buzzer on";
   if (state.autoMode) return "Driving forward";
   return `Manual: ${DIRECTION_NAMES[state.manualDir]}`;
 }
 
+function headStatusText() {
+  if (state.demo || !state.measures) return "N/A";
+  if (baseline.yaw === null) return "Not calibrated";
+  if (state.headDownSec > 0) return "Down";
+  if (state.awaySec > 0) return "Turned away";
+  return "Facing ahead";
+}
+
 function updateReadouts() {
-  $("ear").textContent = state.ear === null ? "N/A" : state.ear.toFixed(2);
-  $("timer").textContent = `${state.closedSeconds.toFixed(2)} s`;
+  $("ear").textContent = state.ear === null ? "N/A" : `${state.ear.toFixed(2)} (${cfg.threshold.toFixed(2)})`;
+  $("timer").textContent = `${Math.max(state.closedSec, state.headDownSec, state.noFaceSec).toFixed(2)} s`;
   $("carState").textContent = carStatusText();
+  $("headState").textContent = headStatusText();
+  $("perclos").textContent = `${Math.round(state.perclos * 100)}%`;
+  $("fatigueCount").textContent = `${events.yawns.length} / ${events.nods.length}`;
+  $("lightState").textContent = state.demo || state.brightness === null ? "N/A"
+    : state.brightness < RULES.lowLight ? `Low (${Math.round(state.brightness)})` : `OK (${Math.round(state.brightness)})`;
 
   const label = $("stageLabel");
-  if (state.closedSeconds >= cfg.maxInterval) {
-    label.className = "stage-label crit"; label.textContent = "Critical: Telegram alert";
-  } else if (state.closedSeconds >= cfg.minInterval) {
-    label.className = "stage-label warn"; label.textContent = "Car stopped: buzzer on";
-  } else if (state.closedSeconds > 0.3) {
-    label.className = "stage-label warn"; label.textContent = "Eyes closed";
+  if (state.alarm) {
+    label.className = "stage-label crit"; label.textContent = `Car stopped: ${state.alarm}`;
+  } else if (!state.ready) {
+    label.className = "stage-label warn"; label.textContent = "Waiting for camera";
+  } else if (state.closedSec > 0.3 || state.noFaceSec > 0.3 || state.headDownSec > 0.3) {
+    label.className = "stage-label warn"; label.textContent = "Watch out";
+  } else if (state.awaySec >= RULES.lookAwaySec || state.fatigue) {
+    label.className = "stage-label warn"; label.textContent = state.fatigue ? "Fatigue signs" : "Looking away";
   } else {
     label.className = "stage-label ok"; label.textContent = "Awake";
   }
@@ -507,8 +719,9 @@ function updateReadouts() {
 // ---------- Main loop ----------
 function loop() {
   const now = performance.now();
+  state.lastLoop = now;
   const det = detect(now);
-  updateTimers(det.closed);
+  update(det, now / 1000);
   drawFrame(det);
   updateReadouts();
   requestAnimationFrame(loop);
@@ -516,9 +729,7 @@ function loop() {
 
 // ---------- Camera and model ----------
 async function loadModel() {
-  const vision = await FilesetResolver.forVisionTasks(
-    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
-  );
+  const vision = await FilesetResolver.forVisionTasks("./vendor/tasks-vision/wasm");
   // The model file sits in the project root, one folder above this page
   return FaceLandmarker.createFromOptions(vision, {
     baseOptions: { modelAssetPath: "../face_landmarker.task" },
@@ -527,7 +738,12 @@ async function loadModel() {
   });
 }
 
+let cameraStarting = false;
 async function startCamera() {
+  // The page starts the camera on load; ignore a second start while one is running.
+  if (cameraStarting || cameraStream) return;
+  cameraStarting = true;
+  $("cameraBtn").disabled = true;
   try {
     cameraStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
     video.srcObject = cameraStream;
@@ -538,23 +754,31 @@ async function startCamera() {
     state.demo = false;
     $("cameraBtn").textContent = "Camera on";
     $("demoBtn").disabled = false;
+    $("calibrateBtn").disabled = false;
     log("Camera and face model ready", "ok");
+    startCalibration();
   } catch (err) {
     log(`Camera or model unavailable: ${err.message}. Switching to demo mode.`, "warn");
     $("cameraBtn").disabled = false;
     enableDemo();
+  } finally {
+    cameraStarting = false;
   }
 }
 
 function enableDemo() {
   state.demo = true;
+  calib.active = false;
   if (cameraStream) {
     cameraStream.getTracks().forEach(t => t.stop());
     cameraStream = null;
   }
   canvas.width = 720;
   canvas.height = 480;
+  $("cameraBtn").textContent = "Start camera";
+  $("cameraBtn").disabled = false;
   $("demoBtn").disabled = true;
+  $("calibrateBtn").disabled = true;
   log("Demo mode on. Hold Space to close your eyes.", "warn");
 }
 
@@ -563,6 +787,7 @@ $("cameraBtn").addEventListener("click", () => {
   $("cameraBtn").disabled = true;
   startCamera();
 });
+$("calibrateBtn").addEventListener("click", startCalibration);
 $("demoBtn").addEventListener("click", enableDemo);
 $("telegramBtn").addEventListener("click", connectTelegram);
 
@@ -599,14 +824,18 @@ for (const id of ["threshold", "minInterval", "maxInterval"]) {
   $(id).addEventListener("change", e => {
     const value = parseFloat(e.target.value);
     if (!Number.isFinite(value)) return;
-    if (id === "threshold") cfg.threshold = value;
-    else if (id === "minInterval") cfg.minInterval = value;
-    else cfg.maxInterval = value;
+    if (id === "threshold") cfg.threshold = clamp(value, 0.05, 0.5);
+    else if (id === "minInterval") cfg.minInterval = Math.max(0.5, value);
+    else cfg.maxInterval = Math.max(1, value);
     if (cfg.minInterval >= cfg.maxInterval) {
       log("Car stop time must be shorter than the Telegram alert time", "err");
     }
   });
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && hw.car) log("Page hidden: monitoring paused, the car is stopped", "warn");
+});
 
 window.addEventListener("keydown", e => {
   if (state.demo && e.code === "Space") {

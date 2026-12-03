@@ -23,6 +23,12 @@ A laptop webcam watches your eyes. If your eyes stay closed for **2 seconds**, t
 - **Eyes closed 5 s:** Telegram alert (optional).
 - **Manual mode:** turn auto off and drive with the Forward, Back, Left, and Right buttons.
 - **Safety:** if the Bluetooth link drops, the car stops on its own within 1 second.
+- **Driver not visible or head down for 2 s:** the car stops and the buzzer sounds, the same as closed eyes.
+- **Looking away for 3 s:** the buzzer sounds while the car keeps driving.
+- **Fatigue warning:** shown when the eyes were closed more than 15% of the last minute (PERCLOS), or after 3 yawns or 3 head nods in 5 minutes.
+- **Calibration:** when the camera starts, the app measures your open eyes and head position for 3 s and sets the eye threshold for you.
+- **Low light:** the app warns when the picture is too dark for reliable tracking.
+- **Fail-safe in the app:** if the page stops tracking (tab hidden, browser busy), the car is stopped. Until the camera is ready, the car is held still.
 
 ## What's in this folder
 
@@ -31,10 +37,12 @@ A laptop webcam watches your eyes. If your eyes stay closed for **2 seconds**, t
 | `firmware/car-esp32/car-esp32.ino` | Code for the ESP32 on the car (Bluetooth, motors, buzzer) |
 | `firmware/telegram-esp32/telegram-esp32.ino` | Optional code for a second ESP32 that sends Telegram alerts |
 | `web/index.html` | The web app (camera, eye tracking, car control) |
+| `web/vendor/tasks-vision/` | MediaPipe Tasks Vision 0.10.14 (Apache-2.0), stored locally so the app runs offline |
 | `face_landmarker.task` | MediaPipe face model used by the web app. Keep it here. |
 | `start_web_app.bat` | Starts the web app on Windows |
 | `start_web_app.sh` | Starts the web app on macOS and Linux |
 | `USAGE.md` | Step-by-step setup and use |
+| `tests/simulate_logic.mjs` | Checks the stop / warning rules without a browser: `node tests/simulate_logic.mjs` |
 
 ## Parts
 
@@ -52,7 +60,7 @@ A laptop webcam watches your eyes. If your eyes stay closed for **2 seconds**, t
 - [Arduino IDE 2](https://www.arduino.cc/en/software) with the **esp32 by Espressif** board package (version 3.x)
 - Chrome or Edge on the laptop
 - Python 3 (only needed to run the web app's local server)
-- Internet access on the laptop, because the face tracking library loads from a CDN
+- No internet needed: the face tracking library is stored in `web/vendor/tasks-vision`
 
 ## Status
 
