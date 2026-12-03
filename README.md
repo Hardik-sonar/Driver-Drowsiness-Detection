@@ -43,6 +43,11 @@ A laptop webcam watches your eyes. If your eyes stay closed for **2 seconds**, t
 | `start_web_app.sh` | Starts the web app on macOS and Linux |
 | `USAGE.md` | Step-by-step setup and use |
 | `tests/simulate_logic.mjs` | Checks the stop / warning rules without a browser: `node tests/simulate_logic.mjs` |
+| `video/explainer.mp4` | 5-minute explainer video with narration (stored with Git LFS) |
+| `docs/Project-Report.docx` | Project report (Word) |
+| `docs/Project-Report.pdf` | Project report (PDF) |
+| `docs/Presentation.pptx` | Mid-project progress presentation (earlier design) |
+| `REFERENCES.md` | Research papers we used |
 
 ## Parts
 
